@@ -380,7 +380,7 @@ final class RemoteKeys {
         switch (target) {
             case "mute":
                 // The media stream a TV plays everything on, with its own volume bar, as a remote's mute button would.
-                AudioManager audio = ctx.getSystemService(AudioManager.class);
+                AudioManager audio = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
                 if (audio != null) audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
                         AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI);
                 break;
@@ -492,8 +492,20 @@ final class RemoteKeys {
         Intent open = ctx.getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
         if (open == null) open = ctx.getPackageManager().getLaunchIntentForPackage(pkg);
         if (open == null) return;
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (LowRes.isHeavy(pkg)) {
+            // Remote shortcut to a heavy player: go through the opaque cover so the display is never seen
+            // shrinking under Home (there is no Home window here to freeze, so the cover is plain black).
+            try {
+                ctx.startActivity(new Intent(ctx, LaunchCoverActivity.class)
+                        .putExtra(LaunchCoverActivity.EXTRA_TARGET, open)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return;
+            } catch (ActivityNotFoundException | SecurityException ignored) {
+            }
+        }
         try {
-            ctx.startActivity(open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            ctx.startActivity(open);
         } catch (ActivityNotFoundException | SecurityException ignored) {
         }
     }

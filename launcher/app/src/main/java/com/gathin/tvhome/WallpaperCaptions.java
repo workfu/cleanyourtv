@@ -42,7 +42,7 @@ final class WallpaperCaptions {
         File file = folder == null ? null : new File(folder, FILE_NAME);
         if (file == null || !file.isFile() || file.length() > 256 * 1024) return Collections.emptyMap();
         try {
-            return parse(Files.readAllLines(file.toPath(), StandardCharsets.UTF_8));
+            return parse(ApiCompat.readAllLines(file));
         } catch (Exception e) {
             return Collections.emptyMap();
         }

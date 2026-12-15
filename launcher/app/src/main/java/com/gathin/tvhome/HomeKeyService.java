@@ -109,8 +109,8 @@ public class HomeKeyService extends AccessibilityService {
         // The service is directBootAware: Android 11 skips a service that is not while the user is still
         // locked at boot, writes accessibility_enabled=0 and, on TCL G03 firmware, never binds it after the
         // unlock. Config.load reads credential-protected storage, so wait for the unlock before reading it.
-        UserManager users = getSystemService(UserManager.class);
-        if (users.isUserUnlocked()) {
+        UserManager users = (UserManager) getSystemService(Context.USER_SERVICE);
+        if (ApiCompat.isUserUnlocked(users)) {
             loadConfig();
             return;
         }
@@ -123,7 +123,7 @@ public class HomeKeyService extends AccessibilityService {
         };
         registerReceiver(unlockReceiver, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
         // The unlock may have happened between the check and the registration.
-        if (users.isUserUnlocked()) {
+        if (ApiCompat.isUserUnlocked(users)) {
             stopWaitingForUnlock();
             loadConfig();
         }
@@ -175,7 +175,7 @@ public class HomeKeyService extends AccessibilityService {
             }
         };
         registerReceiver(standbyExit, new IntentFilter(Intent.ACTION_SCREEN_OFF));
-        PowerManager power = getSystemService(PowerManager.class);
+        PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (power != null && !power.isInteractive()) leaveForStandby();
     }
 

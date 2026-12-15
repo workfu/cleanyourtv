@@ -196,7 +196,7 @@ final class ClockScene {
             }
             options.inPreferredConfig = Bitmap.Config.RGB_565;
             // sRGB at decode time, as WallpaperPlayer: a colour-profiled photo would be converted every frame.
-            options.inPreferredColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB);
+            options.inPreferredColorSpace = ApiCompat.srgb();
             return BitmapFactory.decodeFile(file.getPath(), options);
         } catch (Exception | OutOfMemoryError failure) {
             return null;

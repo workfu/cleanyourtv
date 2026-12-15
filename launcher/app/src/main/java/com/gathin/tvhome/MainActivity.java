@@ -470,6 +470,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        BluetoothOff.oncePerBoot(this);
         density = getResources().getDisplayMetrics().density;
         // config.xml, overlaid by config.json from a pushed theme (see Config and tools/theme.sh).
         Config cfg = Config.load(this);
@@ -532,7 +533,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         ambient = findViewById(R.id.ambient);
         // The glow is one bitmap, so its alpha can be applied while drawing it. Otherwise every frame of
         // a fade renders it into a full-screen offscreen buffer first.
-        ambient.forceHasOverlappingRendering(false);
+        // API 24+: on older releases the view has no offscreen-buffer shortcut to turn off.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            ambient.forceHasOverlappingRendering(false);
+        }
         ambientGlow = cfg.ambientGlow;
         glowSnap = cfg.glowSnap;
         appGlow = cfg.appGlow;
@@ -541,7 +545,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         hero = findViewById(R.id.hero);
         // The hero is now a group (name, and the cinematic lines): without this every fade of the default
         // shelf would render it through an offscreen buffer first, as the glow above notes.
-        hero.forceHasOverlappingRendering(false);
+        // API 24+: on older releases the view has no offscreen-buffer shortcut to turn off.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            hero.forceHasOverlappingRendering(false);
+        }
         heroMeta = findViewById(R.id.heroMeta);
         heroDots = findViewById(R.id.heroDots);
         heroArt = findViewById(R.id.heroArt);
@@ -882,11 +889,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         topMenu = cfg.topMenu;
         wifiIconOnly = iconOnlyButtons && cfg.wifiLabelWidth <= 0;
         if (cfg.wifiStatusColor) {
-            wifiPlainTint = btnWifi.getCompoundDrawableTintList();
-            wifiOnlineTint = getColorStateList(R.color.pill_icon_online);
+            wifiPlainTint = ApiCompat.compoundTint(btnWifi);
+            wifiOnlineTint = getResources().getColorStateList(R.color.pill_icon_online);
             if (cfg.wifiStatusWarnings) {
-                wifiNoInternetTint = getColorStateList(R.color.pill_icon_no_internet);
-                wifiOfflineTint = getColorStateList(R.color.pill_icon_offline);
+                wifiNoInternetTint = getResources().getColorStateList(R.color.pill_icon_no_internet);
+                wifiOfflineTint = getResources().getColorStateList(R.color.pill_icon_offline);
             }
         }
         if (cfg.topMenu) {
@@ -916,7 +923,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         iconOnlyVpn = vpnPill && cfg.iconOnlyVpn;
         if (iconOnlyVpn) {
             vpnPlainBackground = btnVpn.getBackground().getConstantState();
-            vpnPlainInk = btnVpn.getCompoundDrawableTintList();
+            vpnPlainInk = ApiCompat.compoundTint(btnVpn);
             makeIconOnly(btnVpn);
         }
         btnSettings.setOnLongClickListener(v -> {
@@ -958,6 +965,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             }
         }
         if (festive) applyFestiveSkin((TextView) btnInputs, (TextView) btnSettings);
+        // 5.x keeps the pill icons white (drawableTint is API 23) and the focused pill is white too, so the icon
+        // vanished there. Tint them by hand; the festive icons keep their own colours.
+        if (Build.VERSION.SDK_INT < 23 && !festive) {
+            for (View button : new View[]{btnInputs, btnWifi, btnVpn, btnReorder, btnLibraryTop, btnSettings}) {
+                if (button instanceof TextView) addPillInk((TextView) button);
+            }
+        }
 
         // Hide the glass when focus leaves the tiles.
         // Taken off in onDestroy: recreate() keeps the window, and a listener left on it held every earlier Home.
@@ -994,11 +1008,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         // From the application, not this activity: on Android 12 a ConnectivityManager keeps the context it was
         // made with (its static sInstance, and the callback Messenger the system holds), so every recreate() left
         // the previous Home and its bitmaps behind.
-        ConnectivityManager cm = getApplicationContext().getSystemService(ConnectivityManager.class);
+        ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
-        if (tim != null) tim.registerCallback(inputCallback, handler);
+        ApiCompat.registerTvInput(tim, inputCallback, handler);
         if (cm != null) {
-            cm.registerDefaultNetworkCallback(networkCallback);
+            ApiCompat.registerDefaultNetwork(cm, networkCallback);
             cm.registerNetworkCallback(new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
@@ -1007,6 +1021,18 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         // Not after recreate(): the launch intent survives it and would open the settings again.
         if (savedInstanceState == null && !openLauncherSettingsIfAsked(getIntent()) && !openLibraryIfAsked(getIntent())) {
             openInputsIfAsked(getIntent());
+        }
+        // Cold boot: park the dock row on the bottom padding line. Without a focus event the grid
+        // starts at scroll 0 and the dock appears under the clock instead of at the bottom.
+        // Scroll only: do not take focus or show the hero, so a cold boot keeps the plain home.
+        if (dockRow && !singleRow) {
+            grid.post(() -> {
+                View first = grid.getChildAt(0);
+                if (first == null) return;
+                int decoratedTop = first.getTop() - (int) (6 * density);
+                int dy = decoratedTop - grid.getPaddingTop();
+                if (Math.abs(dy) > (int) (8 * density)) grid.scrollBy(0, dy);
+            });
         }
     }
 
@@ -1125,6 +1151,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onResume() {
         super.onResume();
+        // Before anything can return early: only a heavy player asks for the small surface, and it may have
+        // crashed or been killed before handing the size back, so Home restores its own on every resume.
+        // Exception: while the launch guard is restarting the player behind RecoveryCoverActivity, keep the
+        // small size until it is back; the guard dismisses the cover once Home is native again.
+        if (!LowRes.isRecovering(this)) LowRes.exit();
         resumed = true;
         inFront = true;
         // A festival that started or ended while Home was in the background: rebuild with or without it.
@@ -1275,12 +1306,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     /** True when PackageManager reports apps changed since the last rebuild (one binder call). */
     private boolean packagesChangedSinceRebuild() {
-        ChangedPackages changed = getPackageManager().getChangedPackages(packageSequence);
+        ChangedPackages changed = ApiCompat.changedPackages(getPackageManager(), packageSequence);
         return changed != null && !changed.getPackageNames().isEmpty();
     }
 
     private int currentPackageSequence(int since) {
-        ChangedPackages changed = getPackageManager().getChangedPackages(since);
+        ChangedPackages changed = ApiCompat.changedPackages(getPackageManager(), since);
         return changed != null ? changed.getSequenceNumber() : since;
     }
 
@@ -1451,12 +1482,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             waitingForStorage = false;
         }
         wallpaperPlayer.close();
-        ConnectivityManager cm = getApplicationContext().getSystemService(ConnectivityManager.class);   // as registered
+        ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);   // as registered
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
-        if (tim != null) tim.unregisterCallback(inputCallback);
+        ApiCompat.unregisterTvInput(tim, inputCallback);
         if (cm != null) {
-            cm.unregisterNetworkCallback(networkCallback);
-            cm.unregisterNetworkCallback(vpnCallback);
+            ApiCompat.unregisterNetwork(cm, networkCallback);
+            ApiCompat.unregisterNetwork(cm, vpnCallback);
         }
     }
 
@@ -1576,7 +1607,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             return;
         }
         if (!beginReorder()) return;
-        focusTile(Math.max(0, Math.min(lastFocused, adapter.movableCount() - 1)));
+        // After the layout, not now: beginReorder can rebuild the tiles, and a focus request that finds no holder
+        // falls through to the first focusable in the window (the top bar), where the arrows then do nothing.
+        refocusAfterLayout(Math.max(0, Math.min(lastFocused, adapter.movableCount() - 1)));
         Toast.makeText(this, R.string.reorder_hint, Toast.LENGTH_LONG).show();
     }
 
@@ -1602,7 +1635,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (!beginReorder()) return;
         dockEditing = true;
         dockEditSlot = -1;
-        focusTile(0);
+        refocusAfterLayout(0);
         Toast.makeText(this, R.string.dock_edit_hint, Toast.LENGTH_LONG).show();
     }
 
@@ -1710,11 +1743,26 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         dimOthers();
     }
 
+    /**
+     * Veil drawn over a dimmed tile. A solid colour on the card's foreground instead of View alpha on the whole
+     * tile: an alpha below 1 on a ViewGroup makes HWUI put every tile into its own offscreen layer, and in Move
+     * mode that is ~20 layers re-rendered on every arrow press (RenderThread took ~10x the CPU and keys queued).
+     */
+    private final ColorDrawable dimVeil = new ColorDrawable(0x8C000000);
+
     /** Applies tileAlpha to every attached tile (carried tile bright; the rest dim while reordering). */
     private void dimOthers() {
         for (int i = 0; i < grid.getChildCount(); i++) {
             View item = grid.getChildAt(i);
-            item.setAlpha(tileAlpha(grid.getChildAdapterPosition(item)));
+            float alpha = tileAlpha(grid.getChildAdapterPosition(item));
+            View card = item.findViewById(R.id.card);
+            if (card instanceof FrameLayout) {
+                Drawable want = alpha < 1f ? dimVeil : null;
+                FrameLayout frame = (FrameLayout) card;
+                if (frame.getForeground() != want) frame.setForeground(want);
+            } else {
+                item.setAlpha(alpha);
+            }
         }
     }
 
@@ -1781,7 +1829,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) to = from - COLUMNS;
         else if (from + COLUMNS < n) to = from + COLUMNS;
         else to = from / COLUMNS < (n - 1) / COLUMNS ? n - 1 : from;
-        if (to < 0 || to >= n || to == from) return;
         keepScroll(() -> adapter.move(from, to));
         // The owner carries this tile: where it lands decides whether it is in the dock, not dock_apps (#499).
         if (to < COLUMNS) dockInSession.add(movingKey);
@@ -1816,19 +1863,27 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
      * change fires for a moved tile, so focusTile's already-focused path calls onTileFocused itself.
      */
     private void refocusAfterLayout(int pos) {
-        grid.postOnAnimation(new Runnable() {
+        // handler.postDelayed, not View.postOnAnimation: a call posted while the grid has no attached holder
+        // (right after an adapter reload, or while a popup is still dismissing) was never delivered here, so
+        // focus stayed wherever it was and the arrows moved the top bar instead of the carried app.
+        postFrame(new Runnable() {
             int frames;
 
             @Override
             public void run() {
                 if ((grid.hasPendingAdapterUpdates() || grid.isLayoutRequested()) && ++frames < 10) {
-                    grid.postOnAnimation(this);
+                    postFrame(this, 16);
                     return;
                 }
                 focusTile(pos);
                 dimOthers();   // views that came into view or were rebound during the move
             }
-        });
+        }, 16);
+    }
+
+    /** One frame later, through the main handler. Works whether or not the grid has been attached yet. */
+    private void postFrame(Runnable r, long delayMs) {
+        handler.postDelayed(r, delayMs);
     }
 
     @Override
@@ -1924,7 +1979,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             if (animations && !reducedMotion) glass.animate().alpha(1f).setDuration(180).start();
             else glass.setAlpha(1f);
             glassShown = true;
-        } else if (!animations) {
+        } else if (!animations || reordering) {
+            // Move mode: the ring must land on the tile in the frame the key was handled. The spring glide left
+            // the ring a few frames behind every arrow press, which is what looked like lag.
             springX.cancel();
             springY.cancel();
             glass.setTranslationX(x);
@@ -1943,7 +2000,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             // actually off; reduced motion does it in one jump so it does not fight the highlight.
             boolean scroll = !singleRow && Math.abs(dy) > (int) (8 * density);
             if (scroll) {
-                if (!animations || reducedMotion) grid.scrollBy(0, dy);
+                // In Move mode a smooth scroll would still be gliding when the next key arrives: jump instead.
+                if (!animations || reducedMotion || reordering) grid.scrollBy(0, dy);
                 else grid.smoothScrollBy(0, dy);
             }
             showHero(position, scroll ? r.top - dy : r.top);
@@ -1953,7 +2011,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             showGlowOnly(position);
             // Scroll just enough so the whole glass (not only the tile) is visible.
             revealRect.set(0, -(int) pad * 2, item.getWidth(), item.getHeight() + (int) pad);
-            grid.requestChildRectangleOnScreen(item, revealRect, reducedMotion);
+            grid.requestChildRectangleOnScreen(item, revealRect, reducedMotion || reordering);
         }
     }
 
@@ -1988,7 +2046,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         boolean changed = !label.contentEquals(heroName.getText());
         if (cinematic && heroArtAlpha > 0f) showHeroArt(position);
 
-        if (!animations || reducedMotion) {
+        if (!animations || reducedMotion || reordering) {
             // Snap the shelf instead of sliding and fading it: each of those frames repaints the
             // full-screen panel, and this switch exists for the GPUs that cannot afford it.
             hero.animate().cancel();
@@ -2019,7 +2077,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             }
             heroShown = true;
         } else if (changed) {
-            if (advancedEffects) hero.animate().cancel();
+            // Always: a second key can arrive while the fade-out's end action is still queued, and that end action
+            // would then paint the previous app's name over the new one.
+            hero.animate().cancel();
             hero.animate().alpha(0f).translationX(-12 * density).setDuration(120).withEndAction(() -> {
                 fillHero(position, label);
                 hero.setY(y);
@@ -2070,7 +2130,10 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         heroDots.setVisibility(heroDotsShown ? View.VISIBLE : View.GONE);
         heroArt.setVisibility(heroArtAlpha > 0f ? View.VISIBLE : View.GONE);
         // One stretched bitmap: apply its alpha while drawing instead of through an offscreen buffer.
-        heroArt.forceHasOverlappingRendering(false);
+        // API 24+: on older releases the view has no offscreen-buffer shortcut to turn off.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            heroArt.forceHasOverlappingRendering(false);
+        }
         if (scrimPercent <= 0) return;   // cinematic_scrim 0: no scrim at all
         View scrim = findViewById(R.id.heroScrim);
         Drawable shade = scrimDrawable();
@@ -2271,7 +2334,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         heroArt.setAlpha(0f);
         heroShown = false;
         if (!ambientGlow) return;
-        if (!animations || reducedMotion) {
+        if (!animations || reducedMotion || reordering) {
             setAmbient(color);
             ambient.setAlpha(1f);
             return;
@@ -2383,7 +2446,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (mem != null) appendStat(line, getString(R.string.stats_memory, mem[0], mem[1]));
         String free = formatGb(getResources(), Environment.getDataDirectory().getFreeSpace());
         if (!free.isEmpty()) appendStat(line, getString(R.string.stats_storage, free));
-        return StatsText.forLocale(line.toString(), getResources().getConfiguration().getLocales().get(0));
+        return StatsText.forLocale(line.toString(), ApiCompat.firstLocale(getResources().getConfiguration()));
     }
 
     // -1: need another sample. -2: this source cannot be read (Android 9 hides /proc/stat from apps).
@@ -2677,7 +2740,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             button.setId(View.generateViewId());
             logo.setBounds(0, 0, size, size);
             button.setCompoundDrawablesRelative(logo, null, null, null);
-            button.setCompoundDrawableTintList(null);
+            ApiCompat.setCompoundTint(button, null);
             button.setContentDescription(label);
             Intent target = launch;
             // An input: action switches the TV input, as the tile for the same app does.
@@ -2759,29 +2822,37 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             else card.requestFocus();
             return;
         }
-        // Not laid out yet: scroll there, then focus once the scroll settles.
-        if (!animations) {
-            grid.scrollToPosition(pos);
-            grid.post(() -> {
-                RecyclerView.ViewHolder h = grid.findViewHolderForAdapterPosition(pos);
-                if (h != null) h.itemView.findViewById(R.id.card).requestFocus();
-            });
-            return;
-        }
-        pendingFocusScroll = new RecyclerView.OnScrollListener() {
+        // Not laid out yet: bring it on screen and keep asking for focus over the next few frames. The old path
+        // waited for a smooth scroll to reach SCROLL_STATE_IDLE, which never happens when the tile is already on
+        // screen: entering Move mode that way left focus on the top bar, and every arrow press then moved the
+        // top bar instead of the app being carried.
+        grid.scrollToPosition(pos);
+        focusWhenLaidOut(pos, 8);
+    }
+
+    /** Requests focus for the tile at pos as soon as the grid has a holder for it, retrying for a few frames. */
+    private void focusWhenLaidOut(final int pos, final int attempts) {
+        final Runnable[] self = new Runnable[1];
+        self[0] = new Runnable() {
+            int left = attempts;
+
             @Override
-            public void onScrollStateChanged(@NonNull RecyclerView rv, int newState) {
-                if (newState != RecyclerView.SCROLL_STATE_IDLE) return;
-                rv.removeOnScrollListener(this);
-                if (pendingFocusScroll != this) return;
-                pendingFocusScroll = null;
-                RecyclerView.ViewHolder h = rv.findViewHolderForAdapterPosition(pos);
-                View target = h != null ? h.itemView.findViewById(R.id.card) : rv.getChildAt(0);
-                if (target != null) target.requestFocus();
+            public void run() {
+                RecyclerView.ViewHolder vh = grid.findViewHolderForAdapterPosition(pos);
+                boolean got = false;
+                if (vh != null) {
+                    View card = vh.itemView.findViewById(R.id.card);
+                    if (card.isFocused()) {
+                        onTileFocused(pos, card);
+                        return;
+                    }
+                    got = card.requestFocus();
+                }
+                if (got) return;
+                if (--left > 0) postFrame(self[0], 16);
             }
         };
-        grid.addOnScrollListener(pendingFocusScroll);
-        grid.smoothScrollToPosition(pos);
+        postFrame(self[0], 16);
     }
 
     // ---- top bar ---------------------------------------------------------------------------------
@@ -2808,7 +2879,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         // Spain (es-ES) and Catalan: "Buenas tardes" into the evening; "Buenas noches" from 21.
         // Latin American Spanish (es-MX, es-AR, …) keeps the default hours: evening strings are also
         // «Buenas noches», and there «Buenas noches» from ~17 matches local use better than Spain's 21.
-        Locale locale = getResources().getConfiguration().getLocales().get(0);
+        Locale locale = ApiCompat.firstLocale(getResources().getConfiguration());
         String lang = locale.getLanguage();
         String country = locale.getCountry();
         if ("in".equals(lang) || "id".equals(lang)) {
@@ -3026,7 +3097,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         int flame = 0;
         boolean steady = false;
         try {
-            ConnectivityManager cm = getApplicationContext().getSystemService(ConnectivityManager.class);
+            ConnectivityManager cm = (ConnectivityManager) getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
             boolean wifi = false, ethernet = false;
             // All networks, not just the active one: with a VPN up the active network is the VPN itself.
             for (Network net : cm != null ? cm.getAllNetworks() : new Network[0]) {
@@ -3110,9 +3181,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             ColorStateList tint = online ? wifiOnlineTint : wifiPlainTint;
             // wifi_status_warnings: orange while connected but not validated (a captive portal), red while offline.
             if (wifiNoInternetTint != null) tint = !online ? wifiOfflineTint : validated ? wifiOnlineTint : wifiNoInternetTint;
-            if (wifiOnlineTint != null && btnWifi.getCompoundDrawableTintList() != tint) {
-                btnWifi.setCompoundDrawableTintList(tint);
+            if (wifiOnlineTint != null && ApiCompat.compoundTint(btnWifi) != tint) {
+                ApiCompat.setCompoundTint(btnWifi, tint);
             }
+        }
+        // The icon is re-set above whenever it changes, which drops the hand tint 5.x needs.
+        if (Build.VERSION.SDK_INT < 23 && !festive) {
+            ApiCompat.tintCompoundDrawables(btnWifi, btnWifi.hasFocus() ? PILL_INK : 0xFFFFFFFF);
         }
     }
 
@@ -3136,15 +3211,27 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     /** The open library came from the VPN pill (vpn_pill, no VPN app): closing it returns there while the pill still shows. */
     private boolean libraryFromVpnPill;
 
+    /** pill_text's focused ink: the white focused pill needs a dark icon on 5.x, where drawableTint is missing. */
+    private static final int PILL_INK = 0xFF111111;
+
+    /** Keeps a top pill's icon readable across focus on releases without android:drawableTint. */
+    private void addPillInk(TextView pill) {
+        View.OnFocusChangeListener previous = pill.getOnFocusChangeListener();
+        pill.setOnFocusChangeListener((v, focused) -> {
+            if (previous != null) previous.onFocusChange(v, focused);
+            ApiCompat.tintCompoundDrawables(pill, focused ? PILL_INK : 0xFFFFFFFF);
+        });
+    }
+
     /** Turns a labelled top pill into the round TopButtonIcon shape: no text, the icon centred by even padding. */
     private void makeIconOnly(TextView pill) {
         pill.setContentDescription(pill.getText());
         pill.setText(null);
         pill.setMaxWidth(Integer.MAX_VALUE);
-        int pad = Math.round(10 * density);
+        int pad = Math.round(13 * density);
         pill.setPaddingRelative(pad, 0, pad, 0);
         pill.setCompoundDrawablePadding(0);
-        pill.getLayoutParams().width = Math.round(42 * density);
+        pill.getLayoutParams().width = Math.round(50 * density);
     }
 
     // ---- festive skin ------------------------------------------------------------------------------
@@ -3187,7 +3274,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     private static void setFestiveIcon(TextView pill, Drawable icon) {
         // The pills tint their icons to follow focus; the festive ones keep their own colours.
-        pill.setCompoundDrawableTintList(null);
+        ApiCompat.setCompoundTint(pill, null);
         pill.setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null);
     }
 
@@ -3277,7 +3364,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 btnVpn.setContentDescription(getString(up ? R.string.vpn : R.string.vpn_off));
                 btnVpn.setBackground(up ? VpnBadge.pillBackground(true, density) : vpnPlainBackground.newDrawable());
                 btnVpn.setCompoundDrawablesRelativeWithIntrinsicBounds(VpnBadge.iconOnlyLock(up), 0, 0, 0);
-                btnVpn.setCompoundDrawableTintList(up ? ink : vpnPlainInk);
+                ApiCompat.setCompoundTint(btnVpn, up ? ink : vpnPlainInk);
                 btnVpn.setVisibility(View.VISIBLE);
                 return;
             }
@@ -3285,7 +3372,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             btnVpn.setTextColor(ink);
             btnVpn.setBackground(VpnBadge.pillBackground(up, density));
             btnVpn.setCompoundDrawablesRelativeWithIntrinsicBounds(up ? R.drawable.ic_lock : 0, 0, 0, 0);
-            btnVpn.setCompoundDrawableTintList(ink);
+            ApiCompat.setCompoundTint(btnVpn, ink);
         }
         btnVpn.setVisibility(View.VISIBLE);
     }
@@ -3306,9 +3393,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 || (coocaaSources && !CoocaaSources.list(this).isEmpty());
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         if (!any && tim != null) {
-            for (TvInputInfo info : tim.getTvInputList()) {
+            for (TvInputInfo info : ApiCompat.tvInputs(tim)) {
                 // Inputs hidden in Settings > Inputs are left out of the menu, so they don't count here either.
-                if (info.isPassthroughInput() && !info.isHidden(this)) {
+                if (info.isPassthroughInput() && !ApiCompat.tvInputHidden(info, this)) {
                     any = true;
                     break;
                 }
@@ -3526,7 +3613,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         boolean tunerIsHw = false;
         boolean tunerIsAnalog = false;
         if (tim != null) {
-            List<TvInputInfo> inputs = new ArrayList<>(tim.getTvInputList());
+            List<TvInputInfo> inputs = new ArrayList<>(ApiCompat.tvInputs(tim));
             // HDMI ports first in port order, then AV and the rest.
             Collections.sort(inputs, (a, b) -> {
                 boolean ha = a.getType() == TvInputInfo.TYPE_HDMI, hb = b.getType() == TvInputInfo.TYPE_HDMI;
@@ -3543,7 +3630,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             for (TvInputInfo info : inputs) {
                 String parent = info.getParentId();
                 if (parent == null || !inputIds.contains(parent)) continue;
-                if (!info.isPassthroughInput() || info.isHidden(this)) continue;
+                if (!info.isPassthroughInput() || ApiCompat.tvInputHidden(info, this)) continue;
                 List<TvInputInfo> onPort = cecDevices.get(parent);
                 if (onPort == null) cecDevices.put(parent, onPort = new ArrayList<>());
                 onPort.add(info);
@@ -3555,7 +3642,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 if (!info.isPassthroughInput() || info.getType() != TvInputInfo.TYPE_HDMI) continue;
                 if (info.getParentId() != null && inputIds.contains(info.getParentId())) continue;
                 hdmiPorts++;
-                if (tim.getInputState(info.getId()) == TvInputManager.INPUT_STATE_CONNECTED) hdmiConnected++;
+                if (ApiCompat.tvInputState(tim, info.getId()) == TvInputManager.INPUT_STATE_CONNECTED) hdmiConnected++;
             }
             // inputs_cec_state_only: the TV puts port states on the wrong port (TCL UnionTV, Android 9), so
             // ports show none, and a CEC device row shows its own state, which the CEC bus keeps right.
@@ -3583,7 +3670,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                     }
                 }
                 // Inputs hidden in the TV's Settings > Inputs stay out of the menu too.
-                if (!info.isPassthroughInput() || info.isHidden(this)) continue;
+                if (!info.isPassthroughInput() || ApiCompat.tvInputHidden(info, this)) continue;
                 // input_sources can leave out ports the board reports but the set does not have ("HW8=-").
                 if (Integer.valueOf(-1).equals(mappedSource(info.getId()))) continue;
                 // A CEC device's row is added with its port, below.
@@ -3592,7 +3679,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 String label = l == null ? info.getId() : l.toString();
                 boolean hdmi = info.getType() == TvInputInfo.TYPE_HDMI;
                 if (hdmi && !label.toUpperCase(Locale.ROOT).contains("HDMI")) label = "HDMI " + label;
-                CharSequence custom = InputNames.tidy(info.loadCustomLabel(this));
+                CharSequence custom = InputNames.tidy(ApiCompat.tvInputCustomLabel(info, this));
                 boolean named = custom != null && custom.length() > 0 && !custom.toString().equals(label);
                 if (!hdmi && rows.getChildCount() > 0 && !sawNonHdmi) {
                     View line = addSeparator(rows);
@@ -3605,7 +3692,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                     // Settings > Inputs), then the port. Opening the device's input also makes it the CEC
                     // active source, which wakes it.
                     for (TvInputInfo device : devices) {
-                        CharSequence name = InputNames.tidy(device.loadCustomLabel(this));
+                        CharSequence name = InputNames.tidy(ApiCompat.tvInputCustomLabel(device, this));
                         if (name == null || name.length() == 0) name = named ? custom : device.loadLabel(this);
                         String deviceLabel = name == null || name.length() == 0 ? label : name + " \u00B7 " + label;
                         final String deviceId = device.getId();
@@ -3943,14 +4030,16 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             if (!beginReorder()) return;
             int at = adapter.positionOf(key);   // beginReorder can rebuild the tiles
             if (at < 0) return;
-            focusTile(at);
             pickUp(at);
+            refocusAfterLayout(at);
             Toast.makeText(this, R.string.reorder_hint, Toast.LENGTH_LONG).show();
         });
         if (appLibraryEnabled) addSettingsMenuRow(rows, popup, R.string.library_remove_shortcut, () -> {
             if (LibraryApps.save(this, pkg, false)) reloadApps(false);
             else Toast.makeText(this, R.string.library_save_failed, Toast.LENGTH_LONG).show();
         });
+        Intent remove = SystemSettings.uninstall(this, pkg);
+        if (remove != null) addSettingsMenuRow(rows, popup, R.string.uninstall, () -> open(remove));
         // Some firmware has no App info page at all; a row that only toasts "can't open" helps nobody.
         Intent info = SystemSettings.appInfo(this, pkg);
         if (info != null) addSettingsMenuRow(rows, popup, R.string.library_app_info, () -> open(info));

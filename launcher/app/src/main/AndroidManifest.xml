@@ -9,6 +9,12 @@
 
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- The launch guard kills a runaway heavy player once it has been pushed to the background. -->
+    <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+    <!-- BluetoothOff turns Bluetooth off once after each boot: the Konka firmware switches it back on
+         by itself during startup (measured on the M62). Normal permissions, granted at install. -->
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
     <!-- Needed since Android 10 to read the Wi-Fi network name for the network pill. Never requested at
          runtime: build-and-install grants it with pm grant, so lint's Android 12 "ask for COARSE with
          FINE" rule does not apply here. -->
@@ -180,6 +186,38 @@
                 <data android:scheme="market" android:host="launch" />
             </intent-filter>
         </activity>
+
+        <!-- Opaque launch stage for a heavy player: freezes the screen while the display is shrunk, so
+             Home is never seen resized, then starts the player. Handles its own size/density changes so
+             the frozen frame stays up through the resize instead of the activity being recreated. -->
+        <activity
+            android:name=".LaunchCoverActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="landscape"
+            android:theme="@style/Theme.TvHome"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboard|keyboardHidden|uiMode|navigation" />
+
+        <!-- Opaque stage the launch guard puts up while it kills a runaway player and reopens it, so Home
+             at the small size is never visible between the kill and the restart. Own task, so a Home press
+             cannot clear it off Home's task; leaves on onStop once the restarted player covers it. -->
+        <activity
+            android:name=".RecoveryCoverActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTop"
+            android:screenOrientation="landscape"
+            android:theme="@style/Theme.TvHome"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|fontScale|keyboard|keyboardHidden|uiMode|navigation" />
+
+        <!-- Watches a heavy player for its first 20 s in its own process and restarts it once when it runs
+             away and drains the Low memory zone. -->
+        <service
+            android:name=".LaunchGuardService"
+            android:exported="false"
+            android:process=":guard" />
 
         <!-- The same clock, started by Home itself after home_idle_clock_minutes without input. -->
         <activity

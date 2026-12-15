@@ -274,13 +274,13 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         Set<String> added = new HashSet<>(LibraryApps.load(ctx));
         added.addAll(libraryPreload);
         Set<String> removed = LibraryApps.loadRemoved(ctx);
-        if (!added.isEmpty()) {
-            Set<String> seen = new HashSet<>(tvPackages);
-            for (ResolveInfo ri : pm.queryIntentActivities(
-                    new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
-                if (ri.activityInfo != null && added.contains(ri.activityInfo.packageName)
-                        && seen.add(ri.activityInfo.packageName)) found.add(ri);
-            }
+        // Phone-style Android declares most apps with CATEGORY_LAUNCHER only, so on a non-TV build the
+        // LEANBACK query alone would hide nearly everything. Merge every launcher entry point in, one
+        // tile per package (the LEANBACK entry point wins because it is already in `found`).
+        Set<String> seenLauncher = new HashSet<>(tvPackages);
+        for (ResolveInfo ri : pm.queryIntentActivities(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)) {
+            if (ri.activityInfo != null && seenLauncher.add(ri.activityInfo.packageName)) found.add(ri);
         }
         Map<String, Cards.Card> cardByPkg = new HashMap<>();
         for (Cards.Card c : cards) cardByPkg.put(c.pkg, c);
@@ -292,7 +292,7 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             if (ri.activityInfo == null) continue;
             String pkg = ri.activityInfo.packageName;
             if (pkg.equals(ctx.getPackageName()) || !ri.activityInfo.exported
-                    || !LibraryApps.visible(tvPackages.contains(pkg), hidden.contains(pkg), added.contains(pkg), removed.contains(pkg))) continue;
+                    || !LibraryApps.visible(true, hidden.contains(pkg), added.contains(pkg), removed.contains(pkg))) continue;
             ComponentName component = new ComponentName(pkg, ri.activityInfo.name);
             Cards.Card card = cardByPkg.get(pkg);
             if (card != null && !card.component.equals(component)) continue;   // the card stands in for this tile
@@ -304,12 +304,19 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             Drawable banner = null;
             // uniform_tiles draws the icon, so an app's banner is never loaded. A module card keeps its banner.
             if (!(uniformTiles && card == null)) {
+                // The banner is the 16:9 artwork the app ships for exactly this slot, so it wins; the icon
+                // fills the tile when there is none. Both end up edge to edge, which is what makes the row read
+                // as one launcher rather than a pile of different products.
                 banner = bundledBanner(appBanners.get(pkg));
-                if (banner == null) banner = iconTiles.contains(pkg) ? iconBanner(ri.loadIcon(pm)) : loadBanner(pm, ri);
+                if (banner == null) banner = iconTiles.contains(pkg) ? null : loadBanner(pm, ri);
+                if (banner == null) banner = iconBanner(ri.loadIcon(pm), label);
             }
             // The icon is only drawn (and sampled for the glow) when there is no banner, so a tile with a
             // banner skips loading and decoding it.
             Drawable icon = banner == null ? ri.loadIcon(pm) : null;
+            android.util.Log.d("TvHome.Tiles", "[" + fresh.size() + "] " + pkg + " | " + label
+                    + " | banner=" + (banner != null) + " icon=" + (icon != null)
+                    + " kind=" + (card != null ? "CARD" : "APP"));
             if (card != null) {
                 fresh.add(new Entry(Entry.CARD, label, component, banner, icon, card.caption, card.accent));
             } else {
@@ -351,14 +358,89 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
     }
 
     /** icon_tiles: the app's icon centred on a dark banner-shaped tile, for apps whose own banner crops badly. */
-    private Drawable iconBanner(Drawable icon) {
-        int w = 320, h = 180, side = 104;
+    /** Every tile bitmap is exactly this, so one size fits the banner and icon paths alike. */
+    static final int TILE_W = 180, TILE_H = 101;
+
+    private Drawable iconBanner(Drawable icon, String label) {
+        int w = TILE_W, h = TILE_H;
         android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
         android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
-        canvas.drawColor(0xFF15202B);
-        icon.setBounds((w - side) / 2, (h - side) / 2, (w + side) / 2, (h + side) / 2);
+        int tint = icon == null ? 0 : dominantTint(icon);
+        if (icon == null || tint == 0) {
+            // No drawable at all, or one that renders nothing: a letter tile beats a blank rectangle.
+            canvas.drawColor(0xFF2A2F36);
+            android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(0xFFEDEDED);
+            paint.setTextSize(h * 0.46f);
+            paint.setTextAlign(android.graphics.Paint.Align.CENTER);
+            paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            String initial = label == null || label.isEmpty() ? "?" : label.substring(0, 1);
+            canvas.drawText(initial, w / 2f, h / 2f - (paint.descent() + paint.ascent()) / 2f, paint);
+            return new android.graphics.drawable.BitmapDrawable(ctx.getResources(), bmp);
+        }
+        // The tile is filled edge to edge: a backdrop taken from the icon's own dominant colour, then the
+        // icon scaled to cover the tile (a square icon fills the height, a wide logo fills the width).
+        // Leaving the old small centred square made most tiles look half empty.
+        canvas.drawColor(tint);
+        float ar = icon.getIntrinsicHeight() > 0
+                ? icon.getIntrinsicWidth() / (float) icon.getIntrinsicHeight() : 1f;
+        int dw, dh;
+        if (ar >= w / (float) h) {
+            dw = w;
+            dh = Math.round(h / ar);
+        } else {
+            dh = h;
+            dw = Math.round(h * ar);
+        }
+        int left = (w - dw) / 2, top = (h - dh) / 2;
+        icon.setBounds(left, top, left + dw, top + dh);
         icon.draw(canvas);
         return new android.graphics.drawable.BitmapDrawable(ctx.getResources(), bmp);
+    }
+
+    /**
+     * The colour of the icon's own edge, used as the tile backdrop. Sampling the border rather than the
+     * average means the backdrop matches what the icon actually ends with, so a blue square reads as one
+     * blue tile instead of a blue stamp on an unrelated colour.
+     */
+    private int dominantTint(Drawable icon) {
+        android.graphics.Bitmap probe = null;
+        try {
+            int n = 16;
+            probe = android.graphics.Bitmap.createBitmap(n, n, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(probe);
+            icon.setBounds(0, 0, n, n);
+            icon.draw(c);
+            int[] edge = sample(probe, n, true);
+            if (edge == null) edge = sample(probe, n, false);
+            if (edge == null) return 0;
+            // A near-black edge would make the backdrop a hole: lift those to a neutral grey so a dark
+            // glyph still has something to sit on.
+            if ((edge[0] * 299 + edge[1] * 587 + edge[2] * 114) / 1000 < 12) return 0xFF2A2F36;
+            return 0xFF000000 | (edge[0] << 16) | (edge[1] << 8) | edge[2];
+        } catch (Throwable t) {
+            return 0;
+        } finally {
+            if (probe != null) probe.recycle();
+        }
+    }
+
+    /** Mean RGB of the opaque pixels, either the outer ring or the whole icon; null when there are none. */
+    private int[] sample(android.graphics.Bitmap probe, int n, boolean borderOnly) {
+        long r = 0, g = 0, b = 0, count = 0;
+        for (int y = 0; y < n; y++) {
+            for (int x = 0; x < n; x++) {
+                if (borderOnly && x > 0 && y > 0 && x < n - 1 && y < n - 1) continue;
+                int px = probe.getPixel(x, y);
+                if (((px >>> 24) & 0xFF) < 128) continue;
+                r += (px >> 16) & 0xFF;
+                g += (px >> 8) & 0xFF;
+                b += px & 0xFF;
+                count++;
+            }
+        }
+        if (count == 0) return null;
+        return new int[]{(int) (r / count), (int) (g / count), (int) (b / count)};
     }
 
     /** A banner_* drawable bundled with the launcher, or null for none or a name that is not one. */
@@ -375,15 +457,63 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         if (id != 0) {
             try {
                 Resources resources = pm.getResourcesForApplication(ri.activityInfo.applicationInfo);
-                // Keep at least xhdpi detail rather than downsampling artwork before the focus zoom.
-                int density = Math.max(DisplayMetrics.DENSITY_XHIGH, ctx.getResources().getDisplayMetrics().densityDpi);
+                // Decode at the panel's own density: forcing xhdpi on a 120 dpi screen decodes 2.7x the
+                // pixels a tile can show, and 30 tiles of that is what pushed Home to 45 MB.
+                int density = Math.max(DisplayMetrics.DENSITY_MEDIUM,
+                        ctx.getResources().getDisplayMetrics().densityDpi);
                 banner = resources.getDrawableForDensity(id, density, null);
             } catch (PackageManager.NameNotFoundException | Resources.NotFoundException ignored) {
             }
         }
         if (banner == null) banner = ri.activityInfo.loadBanner(pm);
         // A square "banner" counts as none: the tile shows the app's icon and name instead of a blur.
-        return banner != null && isBannerShaped(banner.getIntrinsicWidth(), banner.getIntrinsicHeight()) ? banner : null;
+        if (banner == null || !isBannerShaped(banner.getIntrinsicWidth(), banner.getIntrinsicHeight())) return null;
+        // Re-draw it at tile size. A 120 dpi decode is still ~240x135, and 29 of those is the 5 MB that
+        // separated the banner build from the icon-only one.
+        android.graphics.Bitmap art = android.graphics.Bitmap.createBitmap(TILE_W, TILE_H, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas artCanvas = new android.graphics.Canvas(art);
+        banner.setBounds(0, 0, TILE_W, TILE_H);
+        banner.draw(artCanvas);
+        // A banner that draws nothing (a fully transparent PNG) would leave an empty tile: treat it as none so
+        // the icon path takes over.
+        boolean painted = false;
+        for (int y = 0; y < TILE_H && !painted; y += 4) {
+            for (int x = 0; x < TILE_W; x += 4) {
+                if (((art.getPixel(x, y) >>> 24) & 0xFF) > 8) {
+                    painted = true;
+                    break;
+                }
+            }
+        }
+        if (!painted) {
+            art.recycle();
+            return null;
+        }
+        // A banner that is one flat colour (a placeholder, or a solid black sheet) is worse than no banner:
+        // the tile turns into an empty rectangle and the app's real icon never shows.
+        // Artwork has edges; a placeholder is either one flat colour or a smooth gradient. Compare neighbours
+        // rather than the whole tile against its first pixel, which a gradient would pass.
+        long edge = 0;
+        int pairs = 0;
+        for (int y = 0; y + 4 < TILE_H; y += 4) {
+            for (int x = 0; x + 4 < TILE_W; x += 4) {
+                int a = art.getPixel(x, y), b = art.getPixel(x + 4, y);
+                edge += Math.abs(((a >> 16) & 0xFF) - ((b >> 16) & 0xFF))
+                        + Math.abs(((a >> 8) & 0xFF) - ((b >> 8) & 0xFF))
+                        + Math.abs((a & 0xFF) - (b & 0xFF));
+                pairs++;
+            }
+        }
+        if (pairs > 0 && edge / pairs < 4) {
+            art.recycle();
+            return null;
+        }
+        android.graphics.Bitmap flat = android.graphics.Bitmap.createBitmap(TILE_W, TILE_H, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas flatCanvas = new android.graphics.Canvas(flat);
+        flatCanvas.drawColor(0xFF15202B);
+        flatCanvas.drawBitmap(art, 0, 0, null);
+        art.recycle();
+        return new android.graphics.drawable.BitmapDrawable(ctx.getResources(), flat);
     }
 
     /**
@@ -457,7 +587,7 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             View label = v.findViewById(R.id.label);
             label.setPadding(label.getPaddingLeft(), label.getPaddingTop(), label.getPaddingRight(), Math.round(4f * density));
         }
-        return new Holder(v, listener, animations, advancedEffects, reducedMotion, restNameAlpha, focusOvershoot);
+        return new Holder(v, listener, this, animations, advancedEffects, reducedMotion, restNameAlpha, focusOvershoot);
     }
 
     @Override
@@ -558,6 +688,21 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
             Intent byAction = LaunchActions.intent(e.pkg, action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             if (ctx.getPackageManager().resolveActivity(byAction, 0) != null) i = byAction;
         }
+        // A heavy player is opened through an opaque cover: the screen is frozen as it is, the display is
+        // shrunk behind that cover, and only then is the player started, so it still gets the small surface
+        // from its very first window without Home ever being seen at the small size.
+        if (LowRes.isHeavy(e.pkg)) {
+            if (ctx instanceof Activity) {
+                try {
+                    LowRes.launchHeavy((Activity) ctx, i);
+                    if (cinematic) LastOpened.record(ctx, e.pkg);
+                    return;
+                } catch (Exception ex) {
+                    android.util.Log.w("TvHome.Tiles", "cover launch failed, shrinking in place: " + ex);
+                }
+            }
+            LowRes.enter();
+        }
         try {
             ctx.startActivity(i);
             if (cinematic) LastOpened.record(ctx, e.pkg);
@@ -636,10 +781,12 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         if (from == to || from < 0 || to < 0 || from >= movableCount() || to >= movableCount()) return;
         items.add(to, items.remove(from));
         notifyItemMoved(from, to);
-        // The dock row hides names by position: rebind the tiles whose side of the dock edge changed.
+        // The dock row hides names by position, so the two tiles that swapped sides of the dock edge need a rebind
+        // to show or hide their name. Only those two: rebinding the eight tiles between a dock-to-grid move made
+        // every arrow key rebuild eight display lists, and the Mali in this box spent ~200 ms a frame on it.
         if (from < dockSize || to < dockSize) {
-            int lo = Math.min(from, to), hi = Math.max(from, to);
-            notifyItemRangeChanged(lo, hi - lo + 1);
+            notifyItemChanged(from);
+            notifyItemChanged(to);
         }
     }
 
@@ -929,9 +1076,13 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         /** A dock tile: it grows in place without advanced_effects' lift, which reads as off-centre in the band (#2135). */
         boolean inDock;
 
-        Holder(View v, TileListener listener, boolean animations, boolean advancedEffects,
+        /** The adapter this holder belongs to: Move mode needs its reordering flag on every focus change. */
+        final AppAdapter owner;
+
+        Holder(View v, TileListener listener, AppAdapter owner, boolean animations, boolean advancedEffects,
                boolean reducedMotion, float restNameAlpha, boolean overshoot) {
             super(v);
+            this.owner = owner;
             card = v.findViewById(R.id.card);
             cardBackground = card.getBackground();
             banner = v.findViewById(R.id.banner);
@@ -977,6 +1128,16 @@ public class AppAdapter extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
                     banner.setScaleY(1f);
                     name.setAlpha(focused ? 1f : restNameAlpha);
                     name.setTranslationY(0f);
+                } else if (owner.reordering) {
+                    // Move mode: the highlight has to follow the arrow key in the same frame. The 260 ms zoom with
+                    // .withLayer() below allocated a hardware layer per tile per key press, which is what made
+                    // moving feel heavy; here the scale and the name just jump.
+                    view.setScaleX(s);
+                    view.setScaleY(s);
+                    view.setTranslationY(focused && advancedEffects && !inDock ? -4f * density : 0f);
+                    view.setTranslationZ(focused && advancedEffects ? 8f * density : 0f);
+                    name.setAlpha(focused ? 1f : restNameAlpha);
+                    name.setTranslationY(focused ? density * 4f : -density * 6f);
                 } else if (reducedMotion) {
                     // A short zoom with no hardware layer: building a layer for so short an animation costs more
                     // frames than it saves. The name just appears instead of fading.

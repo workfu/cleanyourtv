@@ -68,6 +68,25 @@ final class SystemSettings {
     }
 
     /**
+     * The system's uninstall confirmation for an app the owner installed (ACTION_DELETE), or null when it
+     * cannot be removed from Home: preinstalled vendor apps are system apps (never offer to disable them:
+     * disabling system packages bricked this firmware before) and some builds have no uninstaller.
+     */
+    static Intent uninstall(Context context, String pkg) {
+        if (context.getPackageName().equals(pkg)) return null;
+        try {
+            android.content.pm.ApplicationInfo ai = context.getPackageManager().getApplicationInfo(pkg, 0);
+            boolean system = (ai.flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0;
+            boolean updated = (ai.flags & android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
+            if (system && !updated) return null;
+        } catch (PackageManager.NameNotFoundException e) {
+            return null;
+        }
+        Intent remove = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg));
+        return context.getPackageManager().resolveActivity(remove, PackageManager.MATCH_DEFAULT_ONLY) != null ? remove : null;
+    }
+
+    /**
      * The TV's display or picture settings. On Xiaomi sets, the AOSP DISPLAY_SETTINGS action resolves to
      * an empty stub in DroidTvSettings; prefer Xiaomi's own PictureActivity where installed.
      */

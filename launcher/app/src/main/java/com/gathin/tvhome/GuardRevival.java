@@ -19,8 +19,8 @@ public class GuardRevival extends NotificationListenerService {
 
     @Override
     public void onListenerConnected() {
-        UserManager users = getSystemService(UserManager.class);
-        if (users != null && !users.isUserUnlocked()) {
+        UserManager users = (UserManager) getSystemService(Context.USER_SERVICE);
+        if (users != null && !ApiCompat.isUserUnlocked(users)) {
             if (unlocked != null) return;
             unlocked = new BroadcastReceiver() {
                 @Override
@@ -30,7 +30,7 @@ public class GuardRevival extends NotificationListenerService {
                 }
             };
             registerReceiver(unlocked, new IntentFilter(Intent.ACTION_USER_UNLOCKED));
-            if (users.isUserUnlocked()) {
+            if (ApiCompat.isUserUnlocked(users)) {
                 stopWaiting();
                 GuardKeep.ensureHomeKey(this);
             }

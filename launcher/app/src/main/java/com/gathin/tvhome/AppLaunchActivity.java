@@ -18,11 +18,21 @@ public class AppLaunchActivity extends Activity {
             if (pkg != null) {
                 Intent launch = getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
                 if (launch == null) launch = getPackageManager().getLaunchIntentForPackage(pkg);
-                if (launch != null) startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    if (LowRes.isHeavy(pkg)) {
+                        // Same cover as a tile tap so the display is only shrunk out of sight. Home's window is
+                        // not ours to capture here, so the cover is plain black.
+                        startActivity(new Intent(this, LaunchCoverActivity.class)
+                                .putExtra(LaunchCoverActivity.EXTRA_TARGET, launch)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    } else {
+                        startActivity(launch);
+                    }
+                }
             }
         } catch (ActivityNotFoundException | SecurityException ignored) {
-        } finally {
-            finish();
         }
+        finish();
     }
 }
