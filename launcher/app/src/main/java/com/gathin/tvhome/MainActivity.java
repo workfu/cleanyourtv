@@ -471,6 +471,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         BluetoothOff.oncePerBoot(this);
+        BootVolume.oncePerBoot(this);
         AdbdGuard.start();
         density = getResources().getDisplayMetrics().density;
         // config.xml, overlaid by config.json from a pushed theme (see Config and tools/theme.sh).
